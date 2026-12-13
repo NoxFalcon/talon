@@ -1,5 +1,6 @@
 mod cli;
 mod context;
+mod identity;
 
 use std::io;
 use std::process;
@@ -11,6 +12,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::cli::Cli;
 use crate::context::{HOME_ENV, TalonHome};
+use crate::identity::DeviceIdentity;
 
 /**
  * NoxFalcon 设备代理（talon）进程入口。
@@ -49,6 +51,12 @@ async fn run(cli: Cli) -> Result<()> {
         bail!("Home directory is required: pass --home <DIR> or set {HOME_ENV}");
     };
     let home = TalonHome::init(raw_home)?;
-    info!(home = %home, "NoxFalcon Talon initialized");
+    let identity = DeviceIdentity::load_or_generate(&home)?;
+    info!(
+        home = %home,
+        public_key = %identity.public_key_base64url(),
+        enc_public_key = %identity.enc_public_key_base64url(),
+        "NoxFalcon Talon initialized"
+    );
     Ok(())
 }
