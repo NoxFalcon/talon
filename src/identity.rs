@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -116,6 +116,18 @@ impl DeviceIdentity {
      */
     pub fn enc_public_key_base64url(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.enc_public.as_bytes())
+    }
+
+    /**
+     * 使用设备 Ed25519 私钥对载荷签名，返回无填充 Base64URL 编码签名。
+     *
+     * @param payload 待签名字节切片
+     * @return Base64URL（无填充）编码的 64 字节签名
+     */
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn sign_base64url(&self, payload: &[u8]) -> String {
+        let signature = self.signing_key.sign(payload);
+        URL_SAFE_NO_PAD.encode(signature.to_bytes())
     }
 
     /**

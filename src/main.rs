@@ -2,6 +2,7 @@ mod cli;
 mod config;
 mod context;
 mod daemon;
+mod engine_client;
 mod identity;
 mod ipc;
 
