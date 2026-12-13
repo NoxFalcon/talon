@@ -15,11 +15,12 @@ use crate::context::{HOME_ENV, TalonHome};
 /**
  * NoxFalcon 设备代理（talon）进程入口。
  */
-fn main() {
+#[tokio::main]
+async fn main() {
     init_tracing();
 
     let cli = Cli::parse();
-    if let Err(err) = run(cli) {
+    if let Err(err) = run(cli).await {
         error!("{err:#}");
         process::exit(1);
     }
@@ -43,7 +44,7 @@ fn init_tracing() {
  * @param cli 已解析的命令行参数
  * @return 执行成功返回 `Ok(())`，失败返回 `anyhow::Error`
  */
-fn run(cli: Cli) -> Result<()> {
+async fn run(cli: Cli) -> Result<()> {
     let Some(raw_home) = cli.home.as_deref() else {
         bail!("Home directory is required: pass --home <DIR> or set {HOME_ENV}");
     };
