@@ -1,4 +1,5 @@
 mod cli;
+mod config;
 mod context;
 mod identity;
 
@@ -11,6 +12,7 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use crate::cli::Cli;
+use crate::config::TalonConfig;
 use crate::context::{HOME_ENV, TalonHome};
 use crate::identity::DeviceIdentity;
 
@@ -51,9 +53,11 @@ async fn run(cli: Cli) -> Result<()> {
         bail!("Home directory is required: pass --home <DIR> or set {HOME_ENV}");
     };
     let home = TalonHome::init(raw_home)?;
+    let config = TalonConfig::load_or_init(&home)?;
     let identity = DeviceIdentity::load_or_generate(&home)?;
     info!(
         home = %home,
+        work_dir = %config.work_dir().display(),
         public_key = %identity.public_key_base64url(),
         enc_public_key = %identity.enc_public_key_base64url(),
         "NoxFalcon Talon initialized"
