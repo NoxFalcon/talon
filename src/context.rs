@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 
 use thiserror::Error;
 
@@ -24,8 +24,11 @@ pub enum ContextError {
     #[error("Failed to create home directory {path}: {source}")]
     CreateHomeFailed { path: PathBuf, source: io::Error },
 
-    #[error("Failed to canonicalize home directory {path}: {source}")]
-    CanonicalizeHomeFailed { path: PathBuf, source: io::Error },
+    #[error("Failed to resolve absolute home directory {path}: {source}")]
+    ResolveHomeFailed { path: PathBuf, source: io::Error },
+
+    #[error("Home directory is not readable {path}: {source}")]
+    HomeNotReadable { path: PathBuf, source: io::Error },
 }
 
 /**
@@ -38,18 +41,14 @@ pub struct TalonHome {
 
 impl TalonHome {
     /**
-     * 校验并初始化主目录：目录不存在时自动创建，路径指向普通文件或不可写时返回错误。
+     * 校验并初始化主目录：目录不存在时自动创建，路径指向普通文件或不可读时返回错误。
      *
      * @param raw 原始主目录路径
      * @return 规范化后的 `TalonHome` 实例，失败时返回 `ContextError`
      */
     pub fn init(raw: &Path) -> Result<Self, ContextError> {
-        let trimmed = raw.to_string_lossy().trim().to_string();
-        if trimmed.is_empty() {
-            return Err(ContextError::EmptyHomePath);
-        }
+        let target = normalize_raw_path(raw)?;
 
-        let target = PathBuf::from(trimmed);
         if target.exists() {
             if !target.is_dir() {
                 return Err(ContextError::HomeNotDirectory { path: target });
@@ -61,24 +60,19 @@ impl TalonHome {
             })?;
         }
 
-        // 规范化为绝对路径，避免后续相对路径解析受工作目录变化影响
-        let canonical =
-            fs::canonicalize(&target).map_err(|source| ContextError::CanonicalizeHomeFailed {
+        // 转为绝对路径（不引入 Windows `\\?\` 扩展前缀），避免受工作目录变化影响
+        let absolute =
+            path::absolute(&target).map_err(|source| ContextError::ResolveHomeFailed {
                 path: target,
                 source,
             })?;
 
-        Ok(Self { path: canonical })
-    }
+        fs::read_dir(&absolute).map_err(|source| ContextError::HomeNotReadable {
+            path: absolute.clone(),
+            source,
+        })?;
 
-    /**
-     * 获取规范化后的主目录绝对路径。
-     *
-     * @return 主目录路径切片
-     */
-    #[cfg_attr(not(test), expect(dead_code))]
-    pub fn path(&self) -> &Path {
-        &self.path
+        Ok(Self { path: absolute })
     }
 
     /**
@@ -87,7 +81,6 @@ impl TalonHome {
      * @param relative 相对于主目录的路径
      * @return 解析后的完整路径
      */
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn resolve(&self, relative: &str) -> PathBuf {
         self.path.join(relative)
     }
@@ -96,6 +89,30 @@ impl TalonHome {
 impl fmt::Display for TalonHome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.path.display())
+    }
+}
+
+/**
+ * 校验并修剪原始路径参数，保留非 UTF-8 字节序列以免信息丢失。
+ *
+ * @param raw 原始路径切片
+ * @return 校验后的 `PathBuf`
+ */
+fn normalize_raw_path(raw: &Path) -> Result<PathBuf, ContextError> {
+    match raw.to_str() {
+        Some(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(ContextError::EmptyHomePath);
+            }
+            Ok(PathBuf::from(trimmed))
+        }
+        None => {
+            if raw.as_os_str().is_empty() {
+                return Err(ContextError::EmptyHomePath);
+            }
+            Ok(raw.to_path_buf())
+        }
     }
 }
 
@@ -123,11 +140,13 @@ mod tests {
     fn init_creates_missing_directory_and_resolves_children() {
         let dir = temp_path("create-dir");
         let home = TalonHome::init(&dir).expect("should create missing home directory");
+        let home_dir = home.resolve("");
 
-        assert!(home.path().is_dir());
-        assert_eq!(home.resolve("secrets"), home.path().join("secrets"));
+        assert!(home_dir.is_absolute());
+        assert!(home_dir.is_dir());
+        assert_eq!(home.resolve("secrets"), home_dir.join("secrets"));
 
-        let _ = fs::remove_dir_all(home.path());
+        let _ = fs::remove_dir_all(home_dir);
     }
 
     #[test]
