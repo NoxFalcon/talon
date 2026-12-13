@@ -1,0 +1,13 @@
+/target/
+
+### IntelliJ IDEA / RustRover ###
+.idea/
+*.iws
+*.iml
+*.ipr
+
+### VS Code ###
+.vscode/
+
+### NoxFalcon ###
+.noxfalcon/
