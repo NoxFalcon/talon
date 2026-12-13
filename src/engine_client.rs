@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::identity::DeviceIdentity;
 
 const HEADER_TIMESTAMP: &str = "X-Talon-Timestamp";
-const REGISTER_PATH: &str = "/api/v1/devices/register";
+const REGISTER_PATH: &str = "/api/v1/talon/register";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /**
@@ -295,7 +295,7 @@ mod tests {
             let n = socket.read(&mut buf).await.unwrap();
             let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
 
-            assert!(req_text.starts_with("POST /api/v1/devices/register HTTP/1.1"));
+            assert!(req_text.starts_with("POST /api/v1/talon/register HTTP/1.1"));
             assert!(req_text.to_ascii_lowercase().contains("x-talon-timestamp:"));
             assert!(req_text.contains("\"enrollmentToken\":\"tok-123\""));
             assert!(req_text.contains("\"name\":\"workstation-01\""));
