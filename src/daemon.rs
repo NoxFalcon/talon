@@ -156,6 +156,13 @@ async fn handle_register(
         };
     }
 
+    if let Err(err) = TalonConfig::save_server_url(&state.home, &next_state.server_url) {
+        warn!(error = %err, "Failed to persist server URL to config");
+        return IpcResponse::Error {
+            message: err.to_string(),
+        };
+    }
+
     info!(
         server_url = %next_state.server_url,
         name = %next_state.name,
@@ -303,6 +310,12 @@ mod tests {
             RegistrationState::load(&state.home).unwrap(),
             state.registration
         );
+        let cfg = crate::config::TalonConfig::load_or_init_with_default(
+            &state.home,
+            &state.home.resolve("work"),
+        )
+        .unwrap();
+        assert_eq!(cfg.server_url(), Some(format!("http://{addr}").as_str()));
 
         server_task.await.unwrap();
         let _ = fs::remove_dir_all(state.home.resolve(""));

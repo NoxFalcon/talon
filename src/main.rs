@@ -63,8 +63,73 @@ async fn run(cli: Cli) -> Result<()> {
             let identity = DeviceIdentity::load_or_generate(&home)?;
             daemon::run(home, &config, identity).await
         }
+        Command::Register { token, url, name } => run_register(token, url, name).await,
         Command::Status => run_status().await,
     }
+}
+
+/**
+ * 通过平台标准本地 IPC 驱动运行中的 daemon 完成设备注册。
+ *
+ * @param token 一次性设备注册码
+ * @param url `engine` 服务端基础 URL
+ * @param name 可选设备名称，缺省使用本机主机名
+ * @return 注册成功返回 `Ok(())`，失败返回 `anyhow::Error`
+ */
+async fn run_register(token: String, url: String, name: Option<String>) -> Result<()> {
+    let device_name = name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(default_device_name);
+
+    match send_request(&IpcRequest::Register {
+        server_url: url,
+        enrollment_token: token,
+        name: device_name,
+    })
+    .await?
+    {
+        IpcResponse::Registered {
+            server_url,
+            name,
+            registered_at,
+        } => {
+            println!("Registered: true");
+            println!("Server: {server_url}");
+            println!("Name: {name}");
+            println!("Registered at: {registered_at}");
+            Ok(())
+        }
+        IpcResponse::Error { message } => bail!("Daemon error: {message}"),
+        other => bail!("Unexpected IPC response: {other:?}"),
+    }
+}
+
+/**
+ * 获取当前主机名作为默认设备显示名称，无法获取时回落为 `talon-device`。
+ *
+ * @return 默认设备名称
+ */
+fn default_device_name() -> String {
+    let from_env = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    if let Some(name) = from_env {
+        return name;
+    }
+
+    #[cfg(unix)]
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    "talon-device".to_string()
 }
 
 /**

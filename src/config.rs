@@ -53,6 +53,8 @@ pub enum ConfigError {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RawConfig {
     work_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_url: Option<String>,
 }
 
 /**
@@ -61,6 +63,7 @@ struct RawConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TalonConfig {
     work_dir: PathBuf,
+    server_url: Option<String>,
 }
 
 impl TalonConfig {
@@ -82,7 +85,7 @@ impl TalonConfig {
      * @param default_dir 未配置 `work_dir` 时使用的默认工作目录
      * @return 校验后的 `TalonConfig` 实例
      */
-    fn load_or_init_with_default(
+    pub(crate) fn load_or_init_with_default(
         home: &TalonHome,
         default_dir: &Path,
     ) -> Result<Self, ConfigError> {
@@ -101,6 +104,7 @@ impl TalonConfig {
         } else {
             let defaults = RawConfig {
                 work_dir: Some(default_dir.to_string_lossy().into_owned()),
+                server_url: None,
             };
             let serialized = toml::to_string_pretty(&defaults)
                 .map_err(|source| ConfigError::SerializeConfig { source })?;
@@ -115,7 +119,50 @@ impl TalonConfig {
             Some(raw) => resolve_work_dir(home, &raw, &config_path)?,
             None => ensure_work_dir(default_dir)?,
         };
-        Ok(Self { work_dir })
+        let server_url = raw_config
+            .server_url
+            .map(|url| url.trim().trim_end_matches('/').to_string())
+            .filter(|url| !url.is_empty());
+        Ok(Self {
+            work_dir,
+            server_url,
+        })
+    }
+
+    /**
+     * 更新并持久化 `<home>/config.toml` 中的 `server_url` 配置项。
+     *
+     * @param home 已初始化的 talon 主目录
+     * @param server_url 规范化后的 `engine` 基础 URL
+     * @return 写入成功返回 `Ok(())`
+     */
+    pub fn save_server_url(home: &TalonHome, server_url: &str) -> Result<(), ConfigError> {
+        let config_path = home.resolve(CONFIG_FILE);
+        let mut raw_config = if config_path.exists() {
+            let content =
+                fs::read_to_string(&config_path).map_err(|source| ConfigError::ReadConfig {
+                    path: config_path.clone(),
+                    source,
+                })?;
+            toml::from_str::<RawConfig>(&content).map_err(|source| ConfigError::ParseConfig {
+                path: config_path.clone(),
+                source: Box::new(source),
+            })?
+        } else {
+            RawConfig {
+                work_dir: Some(default_work_dir(home).to_string_lossy().into_owned()),
+                server_url: None,
+            }
+        };
+
+        raw_config.server_url = Some(server_url.trim().trim_end_matches('/').to_string());
+        let serialized = toml::to_string_pretty(&raw_config)
+            .map_err(|source| ConfigError::SerializeConfig { source })?;
+        fs::write(&config_path, serialized).map_err(|source| ConfigError::WriteConfig {
+            path: config_path,
+            source,
+        })?;
+        Ok(())
     }
 
     /**
@@ -125,6 +172,16 @@ impl TalonConfig {
      */
     pub fn work_dir(&self) -> &Path {
         &self.work_dir
+    }
+
+    /**
+     * 获取已配置的 `engine` 基础 URL（若尚未注册则为 `None`）。
+     *
+     * @return 服务端基础 URL
+     */
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn server_url(&self) -> Option<&str> {
+        self.server_url.as_deref()
     }
 }
 
@@ -429,6 +486,25 @@ mod tests {
             default_work_dir_linux(&home, |_| None),
             home.resolve("work")
         );
+
+        let _ = fs::remove_dir_all(home.resolve(""));
+    }
+
+    #[test]
+    fn save_server_url_persists_without_losing_work_dir() {
+        let home = temp_home("save-url");
+        let work_dir = home.resolve("custom-work");
+        let cfg = TalonConfig::load_or_init_with_default(&home, &work_dir)
+            .expect("should init default config");
+        assert_eq!(cfg.server_url(), None);
+
+        TalonConfig::save_server_url(&home, "http://localhost:8080/")
+            .expect("should save server_url");
+
+        let reloaded = TalonConfig::load_or_init_with_default(&home, &home.resolve("unused"))
+            .expect("should reload config");
+        assert_eq!(reloaded.work_dir(), work_dir);
+        assert_eq!(reloaded.server_url(), Some("http://localhost:8080"));
 
         let _ = fs::remove_dir_all(home.resolve(""));
     }

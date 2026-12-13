@@ -43,12 +43,51 @@ pub enum Command {
     /**
      * 在前台启动守护进程，供系统服务管理器托管。
      */
-    #[command(about = "Run the talon daemon in the foreground")]
+    #[command(about = "Run the talon daemon in the foreground", long_about = None)]
     Daemon,
+
+    /**
+     * 通过本地 IPC 驱动运行中的守护进程向 engine 注册当前设备。
+     */
+    #[command(about = "Register this device with NoxFalcon Engine", long_about = None)]
+    Register {
+        /**
+         * 管理员签发的一次性设备注册码。
+         */
+        #[arg(
+            long,
+            value_name = "TOKEN",
+            help = "One-time enrollment token issued by Engine",
+            long_help = None
+        )]
+        token: String,
+
+        /**
+         * engine 服务端基础 URL。
+         */
+        #[arg(
+            long,
+            value_name = "URL",
+            help = "Engine base URL (e.g. http://localhost:8080)",
+            long_help = None
+        )]
+        url: String,
+
+        /**
+         * 可选设备显示名称，未指定时使用本机主机名。
+         */
+        #[arg(
+            long,
+            value_name = "NAME",
+            help = "Device display name (defaults to machine hostname)",
+            long_help = None
+        )]
+        name: Option<String>,
+    },
 
     /**
      * 通过本地 IPC 查询运行中守护进程的状态。
      */
-    #[command(about = "Show running daemon status")]
+    #[command(about = "Show running daemon status", long_about = None)]
     Status,
 }
