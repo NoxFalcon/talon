@@ -2,6 +2,7 @@ mod cli;
 mod config;
 mod context;
 mod identity;
+mod ipc;
 
 use std::io;
 use std::process;
