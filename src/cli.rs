@@ -45,4 +45,10 @@ pub enum Command {
      */
     #[command(about = "Run the talon daemon in the foreground")]
     Daemon,
+
+    /**
+     * 通过本地 IPC 查询运行中守护进程的状态。
+     */
+    #[command(about = "Show running daemon status")]
+    Status,
 }

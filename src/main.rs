@@ -16,6 +16,7 @@ use crate::cli::{Cli, Command};
 use crate::config::TalonConfig;
 use crate::context::{HOME_ENV, TalonHome};
 use crate::identity::DeviceIdentity;
+use crate::ipc::{IpcRequest, IpcResponse, send_request};
 
 /**
  * NoxFalcon 设备代理（talon）进程入口。
@@ -60,5 +61,31 @@ async fn run(cli: Cli) -> Result<()> {
             let identity = DeviceIdentity::load_or_generate(&home)?;
             daemon::run(&home, &config, &identity).await
         }
+        Command::Status => run_status().await,
+    }
+}
+
+/**
+ * 通过平台标准本地 IPC 查询运行中的 daemon 状态并输出至标准输出。
+ *
+ * @return 查询成功返回 `Ok(())`，daemon 未运行或返回错误时返回 `anyhow::Error`
+ */
+async fn run_status() -> Result<()> {
+    match send_request(&IpcRequest::Status).await? {
+        IpcResponse::Status {
+            home,
+            work_dir,
+            public_key,
+            enc_public_key,
+        } => {
+            println!("Daemon: running");
+            println!("Home: {home}");
+            println!("Work dir: {work_dir}");
+            println!("Public key: {public_key}");
+            println!("Enc public key: {enc_public_key}");
+            Ok(())
+        }
+        IpcResponse::Error { message } => bail!("Daemon error: {message}"),
+        other => bail!("Unexpected IPC response: {other:?}"),
     }
 }

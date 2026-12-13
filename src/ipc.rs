@@ -43,6 +43,7 @@ pub enum IpcError {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
+    Status,
 }
 
 /**
@@ -52,7 +53,15 @@ pub enum IpcRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
     Pong,
-    Error { message: String },
+    Status {
+        home: String,
+        work_dir: String,
+        public_key: String,
+        enc_public_key: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /**
@@ -204,7 +213,6 @@ impl Drop for IpcServer {
  * @param request 待发送的 IPC 请求
  * @return daemon 返回的 `IpcResponse`
  */
-#[expect(dead_code)]
 pub async fn send_request(request: &IpcRequest) -> Result<IpcResponse, IpcError> {
     let endpoint = default_endpoint();
     send_request_to(&endpoint, request).await
@@ -217,7 +225,6 @@ pub async fn send_request(request: &IpcRequest) -> Result<IpcResponse, IpcError>
  * @param request 待发送的 IPC 请求
  * @return daemon 返回的 `IpcResponse`
  */
-#[cfg_attr(not(test), expect(dead_code))]
 pub async fn send_request_to(
     endpoint: &str,
     request: &IpcRequest,
@@ -417,7 +424,6 @@ where
  * @param source 原始系统 I/O 错误
  * @return 映射后的 `IpcError`
  */
-#[cfg_attr(not(test), expect(dead_code))]
 fn map_connect_error(endpoint: &str, source: io::Error) -> IpcError {
     match source.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => IpcError::DaemonNotRunning {
@@ -475,6 +481,9 @@ mod tests {
             server
                 .accept_once(|req| match req {
                     IpcRequest::Ping => IpcResponse::Pong,
+                    IpcRequest::Status => IpcResponse::Error {
+                        message: "unexpected request".to_string(),
+                    },
                 })
                 .await
         });
