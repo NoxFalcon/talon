@@ -1,6 +1,7 @@
 mod endpoint;
 mod protocol;
 
+use std::future::Future;
 use std::io;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -126,14 +127,15 @@ impl IpcServer {
     }
 
     /**
-     * 接受单个客户端连接并交由处理闭包生成响应后写回。
+     * 接受单个客户端连接并交由异步处理闭包生成响应后写回。
      *
-     * @param handler 同步请求处理闭包
+     * @param handler 异步请求处理闭包
      * @return 处理完成返回 `Ok(())`
      */
-    pub async fn accept_once<F>(&mut self, handler: F) -> Result<(), IpcError>
+    pub async fn accept_once<F, Fut>(&mut self, handler: F) -> Result<(), IpcError>
     where
-        F: FnOnce(IpcRequest) -> IpcResponse,
+        F: FnOnce(IpcRequest) -> Fut,
+        Fut: Future<Output = IpcResponse>,
     {
         #[cfg(windows)]
         {
@@ -228,14 +230,15 @@ pub async fn send_request_to(
  * @param handler 请求处理闭包
  * @return 处理结果
  */
-async fn handle_stream<S, F>(stream: S, endpoint: &str, handler: F) -> Result<(), IpcError>
+async fn handle_stream<S, F, Fut>(stream: S, endpoint: &str, handler: F) -> Result<(), IpcError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    F: FnOnce(IpcRequest) -> IpcResponse,
+    F: FnOnce(IpcRequest) -> Fut,
+    Fut: Future<Output = IpcResponse>,
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let req: IpcRequest = read_json_line(reader, endpoint).await?;
-    let resp = handler(req);
+    let resp = handler(req).await;
     write_json_line(&mut writer, &resp, endpoint).await
 }
 
@@ -356,11 +359,13 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             server
-                .accept_once(|req| match req {
-                    IpcRequest::Ping => IpcResponse::Pong,
-                    IpcRequest::Status => IpcResponse::Error {
-                        message: "unexpected request".to_string(),
-                    },
+                .accept_once(|req| async move {
+                    match req {
+                        IpcRequest::Ping => IpcResponse::Pong,
+                        _ => IpcResponse::Error {
+                            message: "unexpected request".to_string(),
+                        },
+                    }
                 })
                 .await
         });

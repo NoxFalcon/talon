@@ -5,6 +5,7 @@ mod daemon;
 mod engine_client;
 mod identity;
 mod ipc;
+mod registration;
 
 use std::process;
 
@@ -60,7 +61,7 @@ async fn run(cli: Cli) -> Result<()> {
             let home = TalonHome::init(raw_home)?;
             let config = TalonConfig::load_or_init(&home)?;
             let identity = DeviceIdentity::load_or_generate(&home)?;
-            daemon::run(&home, &config, &identity).await
+            daemon::run(home, &config, identity).await
         }
         Command::Status => run_status().await,
     }
@@ -76,14 +77,12 @@ async fn run_status() -> Result<()> {
         IpcResponse::Status {
             home,
             work_dir,
-            public_key,
-            enc_public_key,
+            registered,
         } => {
             println!("Daemon: running");
             println!("Home: {home}");
             println!("Work dir: {work_dir}");
-            println!("Public key: {public_key}");
-            println!("Enc public key: {enc_public_key}");
+            println!("Registered: {registered}");
             Ok(())
         }
         IpcResponse::Error { message } => bail!("Daemon error: {message}"),

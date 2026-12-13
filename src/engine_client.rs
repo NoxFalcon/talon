@@ -69,7 +69,6 @@ struct RegisterDeviceRequest<'a> {
  */
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(not(test), expect(dead_code))]
 pub struct RegisterDeviceResponse {
     pub public_key: String,
     pub enc_public_key: String,
@@ -80,7 +79,6 @@ pub struct RegisterDeviceResponse {
 /**
  * 面向 `NoxFalcon Engine` 的异步 HTTP 客户端。
  */
-#[cfg_attr(not(test), expect(dead_code))]
 pub struct EngineClient {
     base_url: String,
     http: Client,
@@ -93,7 +91,6 @@ impl EngineClient {
      * @param raw_base_url `engine` 服务端基础 URL（如 `http://127.0.0.1:8080`）
      * @return 构建成功的 `EngineClient`
      */
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn new(raw_base_url: &str) -> Result<Self, EngineClientError> {
         let trimmed = raw_base_url.trim().trim_end_matches('/');
         if trimmed.is_empty() {
@@ -128,7 +125,6 @@ impl EngineClient {
      * @param name 设备显示名称
      * @return 注册成功返回 `RegisterDeviceResponse`
      */
-    #[cfg_attr(not(test), expect(dead_code))]
     pub async fn register_device(
         &self,
         identity: &DeviceIdentity,
@@ -206,7 +202,6 @@ pub fn build_signing_payload(method: &str, path: &str, timestamp: i64, body: &[u
  *
  * @return Unix 秒级时间戳
  */
-#[cfg_attr(not(test), expect(dead_code))]
 fn current_unix_seconds() -> i64 {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)

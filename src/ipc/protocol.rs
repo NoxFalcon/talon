@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 pub enum IpcRequest {
     Ping,
     Status,
+    Register {
+        server_url: String,
+        enrollment_token: String,
+        name: String,
+    },
 }
 
 /**
@@ -20,8 +25,12 @@ pub enum IpcResponse {
     Status {
         home: String,
         work_dir: String,
-        public_key: String,
-        enc_public_key: String,
+        registered: bool,
+    },
+    Registered {
+        server_url: String,
+        name: String,
+        registered_at: i64,
     },
     Error {
         message: String,
