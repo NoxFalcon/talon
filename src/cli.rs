@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 use crate::context::HOME_ENV;
 
@@ -21,9 +21,28 @@ pub struct Cli {
     #[arg(
         long,
         env = HOME_ENV,
+        global = true,
         value_name = "DIR",
         help = "Runtime home directory (overrides NOXFALCON_HOME)",
         long_help = None
     )]
     pub home: Option<PathBuf>,
+
+    /**
+     * 具体执行的子命令。
+     */
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/**
+ * talon 支持的子命令集合。
+ */
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /**
+     * 在前台启动守护进程，供系统服务管理器托管。
+     */
+    #[command(about = "Run the talon daemon in the foreground")]
+    Daemon,
 }

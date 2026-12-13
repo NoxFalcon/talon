@@ -41,7 +41,6 @@ pub enum IpcError {
  */
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[cfg_attr(not(test), expect(dead_code))]
 pub enum IpcRequest {
     Ping,
 }
@@ -51,7 +50,6 @@ pub enum IpcRequest {
  */
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[cfg_attr(not(test), expect(dead_code))]
 pub enum IpcResponse {
     Pong,
     Error { message: String },
@@ -60,7 +58,6 @@ pub enum IpcResponse {
 /**
  * 绑定在平台标准本地 IPC 端点上的服务端。
  */
-#[cfg_attr(not(test), expect(dead_code))]
 pub struct IpcServer {
     endpoint: String,
     #[cfg(windows)]
@@ -77,7 +74,6 @@ impl IpcServer {
      *
      * @return 绑定成功后的 `IpcServer`
      */
-    #[expect(dead_code)]
     pub fn bind() -> Result<Self, IpcError> {
         Self::bind_at(default_endpoint())
     }
@@ -88,7 +84,6 @@ impl IpcServer {
      * @param endpoint 目标命名管道或 Unix Socket 路径
      * @return 绑定成功后的 `IpcServer`
      */
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn bind_at(endpoint: impl Into<String>) -> Result<Self, IpcError> {
         let endpoint = endpoint.into();
 
@@ -145,7 +140,6 @@ impl IpcServer {
      *
      * @return 端点字符串切片
      */
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
@@ -156,7 +150,6 @@ impl IpcServer {
      * @param handler 同步请求处理闭包
      * @return 处理完成返回 `Ok(())`
      */
-    #[cfg_attr(not(test), expect(dead_code))]
     pub async fn accept_once<F>(&mut self, handler: F) -> Result<(), IpcError>
     where
         F: FnOnce(IpcRequest) -> IpcResponse,
@@ -253,7 +246,6 @@ pub async fn send_request_to(
  *
  * @return 平台标准命名管道或 Unix Socket 路径
  */
-#[expect(dead_code)]
 pub fn default_endpoint() -> String {
     let env_lookup = |key: &str| env::var(key).ok();
 
@@ -280,7 +272,6 @@ pub fn default_endpoint() -> String {
  * @return 命名管道路径
  */
 #[cfg(any(target_os = "windows", test))]
-#[cfg_attr(not(test), expect(dead_code))]
 fn default_endpoint_windows() -> String {
     r"\\.\pipe\noxfalcon-talon".to_string()
 }
@@ -349,7 +340,6 @@ fn non_empty_env(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> Option
  * @param handler 请求处理闭包
  * @return 处理结果
  */
-#[cfg_attr(not(test), expect(dead_code))]
 async fn handle_stream<S, F>(stream: S, endpoint: &str, handler: F) -> Result<(), IpcError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -369,7 +359,6 @@ where
  * @param endpoint 端点描述
  * @return 写入结果
  */
-#[cfg_attr(not(test), expect(dead_code))]
 async fn write_json_line<W, T>(writer: &mut W, value: &T, endpoint: &str) -> Result<(), IpcError>
 where
     W: AsyncWrite + Unpin,
@@ -400,7 +389,6 @@ where
  * @param endpoint 端点描述
  * @return 反序列化后的目标对象
  */
-#[cfg_attr(not(test), expect(dead_code))]
 async fn read_json_line<R, T>(reader: R, endpoint: &str) -> Result<T, IpcError>
 where
     R: AsyncRead + Unpin,
