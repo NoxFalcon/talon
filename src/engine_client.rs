@@ -183,7 +183,6 @@ impl EngineClient {
  * @param body 原始请求体字节切片
  * @return UTF-8 编码的待签名载荷
  */
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn build_signing_payload(method: &str, path: &str, timestamp: i64, body: &[u8]) -> Vec<u8> {
     let digest = Sha256::digest(body);
     let body_hex = format!("{digest:x}");

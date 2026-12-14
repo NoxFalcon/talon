@@ -127,7 +127,6 @@ impl DeviceIdentity {
      * @param payload 待签名字节切片
      * @return Base64URL（无填充）编码的 64 字节签名
      */
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn sign_base64url(&self, payload: &[u8]) -> String {
         let signature = self.signing_key.sign(payload);
         URL_SAFE_NO_PAD.encode(signature.to_bytes())

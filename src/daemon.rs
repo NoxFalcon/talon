@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use anyhow::Result;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::config::TalonConfig;
@@ -7,6 +10,7 @@ use crate::engine_client::EngineClient;
 use crate::identity::DeviceIdentity;
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer};
 use crate::registration::RegistrationState;
+use crate::ws;
 
 /**
  * daemon 运行期上下文与可变状态。
@@ -14,8 +18,9 @@ use crate::registration::RegistrationState;
 struct DaemonState {
     home: TalonHome,
     work_dir: String,
-    identity: DeviceIdentity,
+    identity: Arc<DeviceIdentity>,
     registration: Option<RegistrationState>,
+    server_url_tx: watch::Sender<Option<String>>,
 }
 
 /**
@@ -28,11 +33,21 @@ struct DaemonState {
  */
 pub async fn run(home: TalonHome, config: &TalonConfig, identity: DeviceIdentity) -> Result<()> {
     let registration = RegistrationState::load(&home)?;
+    let initial_server_url = config
+        .server_url()
+        .map(str::to_string)
+        .or_else(|| registration.as_ref().map(|r| r.server_url.clone()));
+
+    let identity = Arc::new(identity);
+    let (server_url_tx, server_url_rx) = watch::channel(initial_server_url);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
     let mut state = DaemonState {
         home,
         work_dir: config.work_dir().display().to_string(),
-        identity,
+        identity: Arc::clone(&identity),
         registration,
+        server_url_tx,
     };
 
     let mut server = IpcServer::bind()?;
@@ -46,7 +61,12 @@ pub async fn run(home: TalonHome, config: &TalonConfig, identity: DeviceIdentity
         "Talon daemon started"
     );
 
-    serve_until_shutdown(&mut server, &mut state).await?;
+    let ws_task = tokio::spawn(ws::run_loop(identity, server_url_rx, shutdown_rx));
+    let serve_res = serve_until_shutdown(&mut server, &mut state).await;
+    let _ = shutdown_tx.send(true);
+    let _ = ws_task.await;
+    serve_res?;
+
     info!("Talon daemon stopped");
     Ok(())
 }
@@ -169,6 +189,9 @@ async fn handle_register(
         public_key = %next_state.public_key,
         "Device registered with engine"
     );
+    let _ = state
+        .server_url_tx
+        .send(Some(next_state.server_url.clone()));
     state.registration = Some(next_state.clone());
 
     IpcResponse::Registered {
@@ -225,12 +248,16 @@ mod tests {
 
     fn sample_state(label: &str) -> DaemonState {
         let home = temp_home(label);
-        let identity = DeviceIdentity::load_or_generate(&home).expect("should generate identity");
+        let identity = std::sync::Arc::new(
+            DeviceIdentity::load_or_generate(&home).expect("should generate identity"),
+        );
+        let (server_url_tx, _rx) = tokio::sync::watch::channel(None);
         DaemonState {
             work_dir: home.resolve("work").display().to_string(),
             home,
             identity,
             registration: None,
+            server_url_tx,
         }
     }
 

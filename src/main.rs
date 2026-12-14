@@ -7,6 +7,7 @@ mod identity;
 mod ipc;
 mod protocol;
 mod registration;
+mod ws;
 
 use std::process;
 

@@ -179,7 +179,6 @@ impl TalonConfig {
      *
      * @return 服务端基础 URL
      */
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn server_url(&self) -> Option<&str> {
         self.server_url.as_deref()
     }

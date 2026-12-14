@@ -1,7 +1,6 @@
 /**
  * `noxfalcon.talon.v1` Protobuf 协议消息定义。
  */
-#[cfg_attr(not(test), expect(dead_code))]
 pub mod v1 {
     #![allow(clippy::all)]
     include!(concat!(env!("OUT_DIR"), "/noxfalcon.talon.v1.rs"));
