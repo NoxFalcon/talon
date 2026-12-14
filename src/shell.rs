@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -14,6 +14,9 @@ use crate::protocol::v1::{
 };
 
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
+const MAX_STREAM_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LINE_READ_BYTES: u64 = 64 * 1024;
+const TRUNCATED_NOTICE: &str = "\n[output truncated]\n";
 
 /**
  * 在指定工作目录下带超时执行 Shell 脚本并构造结果回执。
@@ -173,6 +176,16 @@ pub async fn execute_shell_cancellable(
     }
 }
 
+/**
+ * 持续读取子进程输出流并按行转发增量块，超出单流上限时截断保留内容并排空剩余管道。
+ *
+ * @param pipe 子进程标准输出或标准错误管道
+ * @param task_id 任务唯一标识
+ * @param stream 输出流类型
+ * @param seq 全局递增块序号计数器
+ * @param chunk_tx 可选增量输出发送通道
+ * @return 截断上限内的完整输出文本
+ */
 async fn read_stream_chunks<R: AsyncRead + Unpin>(
     pipe: Option<R>,
     task_id: String,
@@ -180,28 +193,83 @@ async fn read_stream_chunks<R: AsyncRead + Unpin>(
     seq: Arc<AtomicI64>,
     chunk_tx: Option<mpsc::Sender<ExecuteShellOutputChunk>>,
 ) -> String {
+    read_stream_chunks_with_limit(
+        pipe,
+        task_id,
+        stream,
+        seq,
+        chunk_tx,
+        MAX_STREAM_OUTPUT_BYTES,
+    )
+    .await
+}
+
+/**
+ * 带指定字节上限的流式读取实现，便于单元测试覆盖截断边界。
+ *
+ * @param pipe 子进程输出管道
+ * @param task_id 任务唯一标识
+ * @param stream 输出流类型
+ * @param seq 块序号计数器
+ * @param chunk_tx 可选增量输出发送通道
+ * @param max_bytes 允许保留的最大字节数
+ * @return 截断上限内的完整输出文本
+ */
+async fn read_stream_chunks_with_limit<R: AsyncRead + Unpin>(
+    pipe: Option<R>,
+    task_id: String,
+    stream: ShellOutputStream,
+    seq: Arc<AtomicI64>,
+    chunk_tx: Option<mpsc::Sender<ExecuteShellOutputChunk>>,
+    max_bytes: usize,
+) -> String {
     let Some(pipe) = pipe else {
         return String::new();
     };
     let mut reader = BufReader::new(pipe);
     let mut line_buf = Vec::new();
     let mut full = String::new();
+    let mut truncated = false;
 
     loop {
+        if truncated {
+            // 达到上限后继续排空管道，避免子进程因写满缓冲区阻塞
+            let mut discard = [0u8; 8192];
+            match reader.read(&mut discard).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+
         line_buf.clear();
-        match reader.read_until(b'\n', &mut line_buf).await {
+        match (&mut reader)
+            .take(MAX_LINE_READ_BYTES)
+            .read_until(b'\n', &mut line_buf)
+            .await
+        {
             Ok(0) => break,
             Ok(_) => {
                 let text = decode_shell_output(&line_buf);
-                full.push_str(&text);
-                if let Some(tx) = &chunk_tx {
-                    let chunk = ExecuteShellOutputChunk {
-                        task_id: task_id.clone(),
-                        stream: stream as i32,
-                        data: text,
-                        seq: seq.fetch_add(1, Ordering::Relaxed),
-                    };
-                    let _ = tx.send(chunk).await;
+                let remaining = max_bytes.saturating_sub(full.len());
+                let emit_text = if text.len() <= remaining {
+                    text
+                } else {
+                    truncated = true;
+                    let prefix = truncate_utf8(&text, remaining);
+                    format!("{prefix}{TRUNCATED_NOTICE}")
+                };
+
+                if !emit_text.is_empty() {
+                    full.push_str(&emit_text);
+                    if let Some(tx) = &chunk_tx {
+                        let chunk = ExecuteShellOutputChunk {
+                            task_id: task_id.clone(),
+                            stream: stream as i32,
+                            data: emit_text,
+                            seq: seq.fetch_add(1, Ordering::Relaxed),
+                        };
+                        let _ = tx.send(chunk).await;
+                    }
                 }
             }
             Err(_) => break,
@@ -209,6 +277,24 @@ async fn read_stream_chunks<R: AsyncRead + Unpin>(
     }
 
     full
+}
+
+/**
+ * 按字节上限截取合法的 UTF-8 字符串前缀，避免在多字节字符中间截断。
+ *
+ * @param text 原始文本
+ * @param max_bytes 最大字节数
+ * @return 截断后的字符串切片
+ */
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /**
@@ -502,5 +588,38 @@ mod tests {
         assert!(res.error.contains("cancelled"), "error={}", res.error);
 
         let _ = fs::remove_dir_all(work_dir);
+    }
+
+    #[tokio::test]
+    async fn read_stream_chunks_with_limit_truncates_utf8_safely() {
+        use super::{TRUNCATED_NOTICE, read_stream_chunks_with_limit};
+        use crate::protocol::v1::ShellOutputStream;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicI64;
+        use tokio::sync::mpsc;
+
+        let payload = "中文A".repeat(40);
+        let reader = std::io::Cursor::new(payload.as_bytes().to_vec());
+        let seq = Arc::new(AtomicI64::new(1));
+        let (tx, mut rx) = mpsc::channel(8);
+
+        let output = read_stream_chunks_with_limit(
+            Some(reader),
+            "task-limit".to_string(),
+            ShellOutputStream::Stdout,
+            seq,
+            Some(tx),
+            32,
+        )
+        .await;
+
+        assert!(output.ends_with(TRUNCATED_NOTICE), "output={output:?}");
+        assert!(output.len() <= 32 + TRUNCATED_NOTICE.len());
+
+        let mut chunks = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            chunks.push(chunk.data);
+        }
+        assert_eq!(chunks.concat(), output);
     }
 }
