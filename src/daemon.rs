@@ -61,7 +61,12 @@ pub async fn run(home: TalonHome, config: &TalonConfig, identity: DeviceIdentity
         "Talon daemon started"
     );
 
-    let ws_task = tokio::spawn(ws::run_loop(identity, server_url_rx, shutdown_rx));
+    let ws_task = tokio::spawn(ws::run_loop(
+        identity,
+        config.work_dir().to_path_buf(),
+        server_url_rx,
+        shutdown_rx,
+    ));
     let serve_res = serve_until_shutdown(&mut server, &mut state).await;
     let _ = shutdown_tx.send(true);
     let _ = ws_task.await;

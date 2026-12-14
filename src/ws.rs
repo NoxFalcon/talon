@@ -1,10 +1,11 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -14,6 +15,7 @@ use tracing::{debug, info, warn};
 use crate::engine_client::build_signing_payload;
 use crate::identity::DeviceIdentity;
 use crate::protocol::v1::{Heartbeat, TalonFrame, talon_frame::Payload};
+use crate::shell;
 
 const WS_PATH: &str = "/api/v1/talon/ws";
 const HEADER_TIMESTAMP: &str = "X-Talon-Timestamp";
@@ -48,6 +50,7 @@ pub enum WsError {
  */
 pub async fn run_loop(
     identity: Arc<DeviceIdentity>,
+    work_dir: PathBuf,
     mut server_url_rx: watch::Receiver<Option<String>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -71,8 +74,14 @@ pub async fn run_loop(
             continue;
         };
 
-        let result =
-            connect_and_serve(&base_url, &identity, &mut server_url_rx, &mut shutdown_rx).await;
+        let result = connect_and_serve(
+            &base_url,
+            &identity,
+            &work_dir,
+            &mut server_url_rx,
+            &mut shutdown_rx,
+        )
+        .await;
         if *shutdown_rx.borrow() {
             break;
         }
@@ -122,6 +131,7 @@ enum SessionExit {
 async fn connect_and_serve(
     base_url: &str,
     identity: &DeviceIdentity,
+    work_dir: &Path,
     server_url_rx: &mut watch::Receiver<Option<String>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<SessionExit> {
@@ -130,6 +140,8 @@ async fn connect_and_serve(
 
     let (mut ws_stream, _) = connect_async(request).await?;
     info!(url = %ws_url, "Connected to engine WebSocket");
+
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<TalonFrame>(32);
 
     let mut seq: u64 = 1;
     let first_hb = build_heartbeat_frame(seq, current_unix_seconds());
@@ -160,9 +172,16 @@ async fn connect_and_serve(
                     .send(Message::Binary(frame.encode_to_vec().into()))
                     .await?;
             }
+            Some(outbound) = outbound_rx.recv() => {
+                ws_stream
+                    .send(Message::Binary(outbound.encode_to_vec().into()))
+                    .await?;
+            }
             msg = ws_stream.next() => {
                 match msg {
-                    Some(Ok(Message::Binary(bytes))) => handle_incoming_frame(&bytes),
+                    Some(Ok(Message::Binary(bytes))) => {
+                        handle_incoming_frame(&bytes, work_dir, &outbound_tx);
+                    }
                     Some(Ok(Message::Ping(data))) => {
                         ws_stream.send(Message::Pong(data)).await?;
                     }
@@ -176,20 +195,44 @@ async fn connect_and_serve(
 }
 
 /**
- * 解析服务端下发的 Protobuf 二进制帧。
+ * 解析服务端下发的 Protobuf 二进制帧并分发处理。
  *
  * @param bytes 原始二进制帧载荷
+ * @param work_dir 任务执行工作目录
+ * @param outbound_tx 异步回执发送通道
  */
-fn handle_incoming_frame(bytes: &[u8]) {
-    match TalonFrame::decode(bytes) {
-        Ok(frame) => {
-            if let Some(Payload::HeartbeatAck(ack)) = frame.payload {
-                debug!(id = %frame.id, server_time = ack.server_time, "Received heartbeat ack");
-            }
-        }
+fn handle_incoming_frame(bytes: &[u8], work_dir: &Path, outbound_tx: &mpsc::Sender<TalonFrame>) {
+    let frame = match TalonFrame::decode(bytes) {
+        Ok(f) => f,
         Err(err) => {
             warn!(error = %err, "Failed to decode protobuf frame from engine");
+            return;
         }
+    };
+
+    match frame.payload {
+        Some(Payload::HeartbeatAck(ack)) => {
+            debug!(id = %frame.id, server_time = ack.server_time, "Received heartbeat ack");
+        }
+        Some(Payload::ExecuteShellRequest(req)) => {
+            let work_dir = work_dir.to_path_buf();
+            let outbound_tx = outbound_tx.clone();
+            let frame_id = frame.id;
+            info!(task_id = %req.task_id, "Executing shell request from engine");
+            tokio::spawn(async move {
+                let result = shell::execute_shell(&req, &work_dir).await;
+                let reply = TalonFrame {
+                    protocol_version: PROTOCOL_VERSION,
+                    id: frame_id,
+                    timestamp: result.finished_at,
+                    payload: Some(Payload::ExecuteShellResult(result)),
+                };
+                if outbound_tx.send(reply).await.is_err() {
+                    debug!("Dropped shell execution result because WebSocket session closed");
+                }
+            });
+        }
+        _ => {}
     }
 }
 
@@ -429,6 +472,7 @@ mod tests {
         let _ = connect_and_serve(
             &format!("http://{addr}"),
             &identity,
+            &home.resolve(""),
             &mut url_rx,
             &mut shutdown_rx,
         )
