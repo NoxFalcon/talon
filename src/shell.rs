@@ -83,6 +83,7 @@ pub async fn execute_shell_cancellable(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_process_group(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -97,6 +98,8 @@ pub async fn execute_shell_cancellable(
             };
         }
     };
+    let child_pid = child.id();
+    let mut job_guard = attach_process_job(&child);
 
     let seq = Arc::new(AtomicI64::new(1));
     let stdout_pipe = child.stdout.take();
@@ -135,7 +138,7 @@ pub async fn execute_shell_cancellable(
 
     tokio::select! {
         _ = cancel_future => {
-            let _ = child.kill().await;
+            terminate_process_tree(&mut child, child_pid, job_guard.take()).await;
             stdout_task.abort();
             stderr_task.abort();
             ExecuteShellResult {
@@ -156,22 +159,32 @@ pub async fn execute_shell_cancellable(
                 error: String::new(),
                 finished_at: current_unix_seconds(),
             },
-            Ok(Err(err)) => ExecuteShellResult {
-                task_id: req.task_id.clone(),
-                exit_code: -1,
-                stdout: String::new(),
-                stderr: String::new(),
-                error: format!("Failed while waiting for shell process: {err}"),
-                finished_at: current_unix_seconds(),
-            },
-            Err(_) => ExecuteShellResult {
-                task_id: req.task_id.clone(),
-                exit_code: -1,
-                stdout: String::new(),
-                stderr: String::new(),
-                error: format!("Command timed out after {}s", limit.as_secs()),
-                finished_at: current_unix_seconds(),
-            },
+            Ok(Err(err)) => {
+                terminate_process_tree(&mut child, child_pid, job_guard.take()).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                ExecuteShellResult {
+                    task_id: req.task_id.clone(),
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    error: format!("Failed while waiting for shell process: {err}"),
+                    finished_at: current_unix_seconds(),
+                }
+            }
+            Err(_) => {
+                terminate_process_tree(&mut child, child_pid, job_guard.take()).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                ExecuteShellResult {
+                    task_id: req.task_id.clone(),
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    error: format!("Command timed out after {}s", limit.as_secs()),
+                    finished_at: current_unix_seconds(),
+                }
+            }
         }
     }
 }
@@ -295,6 +308,149 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+/**
+ * 为子进程配置独立进程组（Unix）以便取消或超时时清理整棵子进程树。
+ *
+ * @param cmd 待启动的命令构建器
+ */
+fn configure_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+}
+
+#[cfg(windows)]
+struct ProcessJobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+// SAFETY: Job Object 句柄仅在当前任务的异步生命周期内传递并在退出时关闭，无跨线程并发可变共享。
+unsafe impl Send for ProcessJobGuard {}
+
+#[cfg(windows)]
+impl Drop for ProcessJobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: 句柄由 `CreateJobObjectW` 创建且仅在此处释放一次。
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct ProcessJobGuard;
+
+/**
+ * 在 Windows 上为子进程绑定带 `KILL_ON_JOB_CLOSE` 的 Job Object，非 Windows 平台返回 `None`。
+ *
+ * @param child 已启动的子进程句柄
+ * @return 绑定成功返回 Job 守卫，失败或非 Windows 返回 `None`
+ */
+fn attach_process_job(child: &tokio::process::Child) -> Option<ProcessJobGuard> {
+    #[cfg(windows)]
+    {
+        use std::mem::size_of;
+        use std::ptr;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        let raw_process = child.raw_handle()?;
+        // SAFETY: 传入空安全属性与名称创建匿名 Job Object。
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if job.is_null() {
+            return None;
+        }
+
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` 已零初始化并设置合法结构体大小，绑定后在 `AssignProcessToJobObject` 失败时释放句柄。
+        let configured = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            unsafe { CloseHandle(job) };
+            return None;
+        }
+        let assigned = unsafe { AssignProcessToJobObject(job, raw_process as _) };
+        if assigned == 0 {
+            unsafe { CloseHandle(job) };
+            return None;
+        }
+        Some(ProcessJobGuard(job))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+        None
+    }
+}
+
+/**
+ * 终止任务子进程及其所有派生后台孙进程，并回收顶层进程句柄避免僵尸进程。
+ *
+ * @param child 顶层子进程句柄
+ * @param pid 子进程 PID（Unix 下同时作为独立进程组 ID）
+ * @param job Windows Job Object 守卫
+ */
+async fn terminate_process_tree(
+    child: &mut tokio::process::Child,
+    pid: Option<u32>,
+    job: Option<ProcessJobGuard>,
+) {
+    #[cfg(windows)]
+    {
+        if let Some(guard) = job {
+            // SAFETY: `guard.0` 为有效 Job 句柄，`TerminateJobObject` 终止组内全部进程后由 `Drop` 关闭句柄。
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(guard.0, 1);
+            }
+            drop(guard);
+        }
+        let _ = pid;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    #[cfg(unix)]
+    {
+        let _ = job;
+        if let Some(pgid) = pid
+            && let Ok(pgid_i32) = libc::pid_t::try_from(pgid)
+            && pgid_i32 > 0
+        {
+            // SAFETY: 子进程已配置 `process_group(0)`，负 PID 向整组发送 `SIGKILL`。
+            unsafe {
+                libc::kill(-pgid_i32, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, job);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
 }
 
 /**
@@ -621,5 +777,54 @@ mod tests {
             chunks.push(chunk.data);
         }
         assert_eq!(chunks.concat(), output);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_shell_cancellable_terminates_grandchild_process_tree() {
+        use super::execute_shell_cancellable;
+        use tokio::sync::oneshot;
+
+        let dir = temp_work_dir("cancel-tree");
+        let work_dir = dir.resolve("");
+        let pid_file = work_dir.join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display());
+
+        let req = ExecuteShellRequest {
+            task_id: "task-cancel-tree".to_string(),
+            script,
+            timeout_seconds: 30,
+        };
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let pid_file_wait = pid_file.clone();
+        tokio::spawn(async move {
+            for _ in 0..40 {
+                if pid_file_wait.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let _ = cancel_tx.send(());
+        });
+
+        let res = execute_shell_cancellable(&req, &work_dir, None, Some(cancel_rx)).await;
+        assert_eq!(res.exit_code, -1);
+        assert!(res.error.contains("cancelled"));
+
+        let grandchild_pid: i32 = fs::read_to_string(&pid_file)
+            .expect("pid file should exist")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        // 给内核短暂时间完成信号递送与进程回收
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+        assert!(
+            !alive,
+            "grandchild pid {grandchild_pid} should be terminated"
+        );
+
+        let _ = fs::remove_dir_all(work_dir);
     }
 }
