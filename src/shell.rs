@@ -1,11 +1,17 @@
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::protocol::v1::{ExecuteShellRequest, ExecuteShellResult};
+use crate::protocol::v1::{
+    ExecuteShellOutputChunk, ExecuteShellRequest, ExecuteShellResult, ShellOutputStream,
+};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
@@ -17,6 +23,22 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
  * @return 包含退出码、标准输出/错误及完成时间的 `ExecuteShellResult`
  */
 pub async fn execute_shell(req: &ExecuteShellRequest, work_dir: &Path) -> ExecuteShellResult {
+    execute_shell_streaming(req, work_dir, None).await
+}
+
+/**
+ * 在指定工作目录下带超时执行 Shell 脚本，并通过可选通道实时回传增量输出块。
+ *
+ * @param req 来自 `engine` 的脚本执行请求
+ * @param work_dir 已校验的工作目录
+ * @param chunk_tx 可选增量输出发送通道
+ * @return 包含退出码、标准输出/错误及完成时间的 `ExecuteShellResult`
+ */
+pub async fn execute_shell_streaming(
+    req: &ExecuteShellRequest,
+    work_dir: &Path,
+    chunk_tx: Option<mpsc::Sender<ExecuteShellOutputChunk>>,
+) -> ExecuteShellResult {
     if req.script.trim().is_empty() {
         return ExecuteShellResult {
             task_id: req.task_id.clone(),
@@ -41,7 +63,7 @@ pub async fn execute_shell(req: &ExecuteShellRequest, work_dir: &Path) -> Execut
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
             return ExecuteShellResult {
@@ -55,12 +77,38 @@ pub async fn execute_shell(req: &ExecuteShellRequest, work_dir: &Path) -> Execut
         }
     };
 
-    match timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(output)) => ExecuteShellResult {
+    let seq = Arc::new(AtomicI64::new(1));
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(read_stream_chunks(
+        stdout_pipe,
+        req.task_id.clone(),
+        ShellOutputStream::Stdout,
+        Arc::clone(&seq),
+        chunk_tx.clone(),
+    ));
+    let stderr_task = tokio::spawn(read_stream_chunks(
+        stderr_pipe,
+        req.task_id.clone(),
+        ShellOutputStream::Stderr,
+        seq,
+        chunk_tx,
+    ));
+
+    let wait_future = async {
+        let status = child.wait().await?;
+        let stdout = stdout_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.unwrap_or_default();
+        Ok::<_, std::io::Error>((status, stdout, stderr))
+    };
+
+    match timeout(limit, wait_future).await {
+        Ok(Ok((status, stdout, stderr))) => ExecuteShellResult {
             task_id: req.task_id.clone(),
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: decode_shell_output(&output.stdout),
-            stderr: decode_shell_output(&output.stderr),
+            exit_code: status.code().unwrap_or(-1),
+            stdout,
+            stderr,
             error: String::new(),
             finished_at: current_unix_seconds(),
         },
@@ -81,6 +129,44 @@ pub async fn execute_shell(req: &ExecuteShellRequest, work_dir: &Path) -> Execut
             finished_at: current_unix_seconds(),
         },
     }
+}
+
+async fn read_stream_chunks<R: AsyncRead + Unpin>(
+    pipe: Option<R>,
+    task_id: String,
+    stream: ShellOutputStream,
+    seq: Arc<AtomicI64>,
+    chunk_tx: Option<mpsc::Sender<ExecuteShellOutputChunk>>,
+) -> String {
+    let Some(pipe) = pipe else {
+        return String::new();
+    };
+    let mut reader = BufReader::new(pipe);
+    let mut line_buf = Vec::new();
+    let mut full = String::new();
+
+    loop {
+        line_buf.clear();
+        match reader.read_until(b'\n', &mut line_buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let text = decode_shell_output(&line_buf);
+                full.push_str(&text);
+                if let Some(tx) = &chunk_tx {
+                    let chunk = ExecuteShellOutputChunk {
+                        task_id: task_id.clone(),
+                        stream: stream as i32,
+                        data: text,
+                        seq: seq.fetch_add(1, Ordering::Relaxed),
+                    };
+                    let _ = tx.send(chunk).await;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    full
 }
 
 /**
@@ -307,6 +393,40 @@ mod tests {
             "stderr={:?}",
             res.stderr
         );
+
+        let _ = fs::remove_dir_all(work_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_shell_streaming_emits_incremental_chunks() {
+        use super::execute_shell_streaming;
+        use tokio::sync::mpsc;
+
+        let dir = temp_work_dir("stream");
+        let work_dir = dir.resolve("");
+        #[cfg(windows)]
+        let script = "Write-Output 'line-1'; Write-Output 'line-2'";
+        #[cfg(not(windows))]
+        let script = "printf 'line-1\\nline-2\\n'";
+
+        let req = ExecuteShellRequest {
+            task_id: "task-stream".to_string(),
+            script: script.to_string(),
+            timeout_seconds: 10,
+        };
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let res = execute_shell_streaming(&req, &work_dir, Some(tx)).await;
+        assert_eq!(res.exit_code, 0);
+
+        let mut chunks = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            chunks.push(chunk);
+        }
+        let combined: String = chunks.iter().map(|c| c.data.as_str()).collect();
+        assert!(combined.contains("line-1"), "combined={combined:?}");
+        assert!(combined.contains("line-2"), "combined={combined:?}");
+        assert!(chunks.windows(2).all(|w| w[0].seq < w[1].seq));
 
         let _ = fs::remove_dir_all(work_dir);
     }

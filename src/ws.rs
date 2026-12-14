@@ -220,7 +220,26 @@ fn handle_incoming_frame(bytes: &[u8], work_dir: &Path, outbound_tx: &mpsc::Send
             let frame_id = frame.id;
             info!(task_id = %req.task_id, "Executing shell request from engine");
             tokio::spawn(async move {
-                let result = shell::execute_shell(&req, &work_dir).await;
+                let (chunk_tx, mut chunk_rx) =
+                    mpsc::channel::<crate::protocol::v1::ExecuteShellOutputChunk>(32);
+                let chunk_outbound_tx = outbound_tx.clone();
+                let forward_task = tokio::spawn(async move {
+                    while let Some(chunk) = chunk_rx.recv().await {
+                        let chunk_frame = TalonFrame {
+                            protocol_version: PROTOCOL_VERSION,
+                            id: format!("{}-chunk-{}", chunk.task_id, chunk.seq),
+                            timestamp: current_unix_seconds(),
+                            payload: Some(Payload::ExecuteShellOutputChunk(chunk)),
+                        };
+                        if chunk_outbound_tx.send(chunk_frame).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                let result = shell::execute_shell_streaming(&req, &work_dir, Some(chunk_tx)).await;
+                let _ = forward_task.await;
+
                 let reply = TalonFrame {
                     protocol_version: PROTOCOL_VERSION,
                     id: frame_id,
