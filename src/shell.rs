@@ -59,8 +59,8 @@ pub async fn execute_shell(req: &ExecuteShellRequest, work_dir: &Path) -> Execut
         Ok(Ok(output)) => ExecuteShellResult {
             task_id: req.task_id.clone(),
             exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stdout: decode_shell_output(&output.stdout),
+            stderr: decode_shell_output(&output.stderr),
             error: String::new(),
             finished_at: current_unix_seconds(),
         },
@@ -92,8 +92,12 @@ pub async fn execute_shell(req: &ExecuteShellRequest, work_dir: &Path) -> Execut
 fn build_shell_command(script: &str) -> Command {
     #[cfg(windows)]
     {
+        // 强制 PowerShell 控制台与管道使用 UTF-8 编码，避免中文 Windows 默认输出 GBK/CP936
+        let wrapped_script = format!(
+            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n{script}"
+        );
         let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped_script]);
         cmd
     }
 
@@ -103,6 +107,66 @@ fn build_shell_command(script: &str) -> Command {
         cmd.args(["-c", script]);
         cmd
     }
+}
+
+/**
+ * 将子进程标准输出/错误字节流解码为 UTF-8 字符串。
+ *
+ * 优先按 UTF-8 解析；若在 Windows 下遇到原生命令行工具直接输出的本地代码页（如 GBK）字节流，
+ * 则回退使用系统活动代码页与 OEM 代码页解码，最后再兜底有损 UTF-8 转换。
+ *
+ * @param bytes 原始输出字节切片
+ * @return 解码后的 UTF-8 字符串
+ */
+fn decode_shell_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{
+            CP_ACP, CP_OEMCP, MB_ERR_INVALID_CHARS, MultiByteToWideChar,
+        };
+
+        for code_page in [CP_ACP, CP_OEMCP] {
+            let Ok(len) = i32::try_from(bytes.len()) else {
+                break;
+            };
+            // SAFETY: 传入有效只读字节切片长度，先查询所需宽字符缓冲长度，再填充转换后的 UTF-16 缓冲。
+            let wide_len = unsafe {
+                MultiByteToWideChar(
+                    code_page,
+                    MB_ERR_INVALID_CHARS,
+                    bytes.as_ptr(),
+                    len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if wide_len > 0 {
+                let mut wide = vec![0u16; wide_len as usize];
+                let written = unsafe {
+                    MultiByteToWideChar(
+                        code_page,
+                        MB_ERR_INVALID_CHARS,
+                        bytes.as_ptr(),
+                        len,
+                        wide.as_mut_ptr(),
+                        wide_len,
+                    )
+                };
+                if written > 0 {
+                    return String::from_utf16_lossy(&wide[..written as usize]);
+                }
+            }
+        }
+    }
+
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /**
@@ -212,6 +276,37 @@ mod tests {
         let res = execute_shell(&req, &work_dir).await;
         assert_eq!(res.exit_code, -1);
         assert!(res.error.contains("must not be empty"));
+
+        let _ = fs::remove_dir_all(work_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_shell_preserves_utf8_chinese_stdout_and_stderr() {
+        let dir = temp_work_dir("utf8-zh");
+        let work_dir = dir.resolve("");
+        #[cfg(windows)]
+        let script = "Write-Output '中文输出测试'; [Console]::Error.WriteLine('中文错误输出')";
+        #[cfg(not(windows))]
+        let script = "printf '中文输出测试\\n'; printf '中文错误输出\\n' >&2";
+
+        let req = ExecuteShellRequest {
+            task_id: "task-5".to_string(),
+            script: script.to_string(),
+            timeout_seconds: 10,
+        };
+
+        let res = execute_shell(&req, &work_dir).await;
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            res.stdout.contains("中文输出测试"),
+            "stdout={:?}",
+            res.stdout
+        );
+        assert!(
+            res.stderr.contains("中文错误输出"),
+            "stderr={:?}",
+            res.stderr
+        );
 
         let _ = fs::remove_dir_all(work_dir);
     }
