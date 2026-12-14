@@ -1,11 +1,12 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use thiserror::Error;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -142,6 +143,8 @@ async fn connect_and_serve(
     info!(url = %ws_url, "Connected to engine WebSocket");
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<TalonFrame>(32);
+    let active_tasks: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     let mut seq: u64 = 1;
     let first_hb = build_heartbeat_frame(seq, current_unix_seconds());
@@ -180,7 +183,7 @@ async fn connect_and_serve(
             msg = ws_stream.next() => {
                 match msg {
                     Some(Ok(Message::Binary(bytes))) => {
-                        handle_incoming_frame(&bytes, work_dir, &outbound_tx);
+                        handle_incoming_frame(&bytes, work_dir, &outbound_tx, &active_tasks);
                     }
                     Some(Ok(Message::Ping(data))) => {
                         ws_stream.send(Message::Pong(data)).await?;
@@ -201,7 +204,12 @@ async fn connect_and_serve(
  * @param work_dir 任务执行工作目录
  * @param outbound_tx 异步回执发送通道
  */
-fn handle_incoming_frame(bytes: &[u8], work_dir: &Path, outbound_tx: &mpsc::Sender<TalonFrame>) {
+fn handle_incoming_frame(
+    bytes: &[u8],
+    work_dir: &Path,
+    outbound_tx: &mpsc::Sender<TalonFrame>,
+    active_tasks: &Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+) {
     let frame = match TalonFrame::decode(bytes) {
         Ok(f) => f,
         Err(err) => {
@@ -217,7 +225,13 @@ fn handle_incoming_frame(bytes: &[u8], work_dir: &Path, outbound_tx: &mpsc::Send
         Some(Payload::ExecuteShellRequest(req)) => {
             let work_dir = work_dir.to_path_buf();
             let outbound_tx = outbound_tx.clone();
+            let active_tasks = Arc::clone(active_tasks);
             let frame_id = frame.id;
+            let task_id = req.task_id.clone();
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            if let Ok(mut map) = active_tasks.lock() {
+                map.insert(task_id.clone(), cancel_tx);
+            }
             info!(task_id = %req.task_id, "Executing shell request from engine");
             tokio::spawn(async move {
                 let (chunk_tx, mut chunk_rx) =
@@ -237,7 +251,16 @@ fn handle_incoming_frame(bytes: &[u8], work_dir: &Path, outbound_tx: &mpsc::Send
                     }
                 });
 
-                let result = shell::execute_shell_streaming(&req, &work_dir, Some(chunk_tx)).await;
+                let result = shell::execute_shell_cancellable(
+                    &req,
+                    &work_dir,
+                    Some(chunk_tx),
+                    Some(cancel_rx),
+                )
+                .await;
+                if let Ok(mut map) = active_tasks.lock() {
+                    map.remove(&task_id);
+                }
                 let _ = forward_task.await;
 
                 let reply = TalonFrame {
@@ -250,6 +273,14 @@ fn handle_incoming_frame(bytes: &[u8], work_dir: &Path, outbound_tx: &mpsc::Send
                     debug!("Dropped shell execution result because WebSocket session closed");
                 }
             });
+        }
+        Some(Payload::CancelTaskRequest(req)) => {
+            info!(task_id = %req.task_id, "Cancelling shell task per engine request");
+            if let Ok(mut map) = active_tasks.lock()
+                && let Some(cancel_tx) = map.remove(&req.task_id)
+            {
+                let _ = cancel_tx.send(());
+            }
         }
         _ => {}
     }

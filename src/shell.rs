@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use crate::protocol::v1::{
@@ -38,6 +38,24 @@ pub async fn execute_shell_streaming(
     req: &ExecuteShellRequest,
     work_dir: &Path,
     chunk_tx: Option<mpsc::Sender<ExecuteShellOutputChunk>>,
+) -> ExecuteShellResult {
+    execute_shell_cancellable(req, work_dir, chunk_tx, None).await
+}
+
+/**
+ * 在指定工作目录下带超时与取消信号执行 Shell 脚本，并实时回传增量输出块。
+ *
+ * @param req 来自 `engine` 的脚本执行请求
+ * @param work_dir 已校验的工作目录
+ * @param chunk_tx 可选增量输出发送通道
+ * @param cancel_rx 可选取消信号接收端
+ * @return 包含退出码、标准输出/错误及完成时间的 `ExecuteShellResult`
+ */
+pub async fn execute_shell_cancellable(
+    req: &ExecuteShellRequest,
+    work_dir: &Path,
+    chunk_tx: Option<mpsc::Sender<ExecuteShellOutputChunk>>,
+    cancel_rx: Option<oneshot::Receiver<()>>,
 ) -> ExecuteShellResult {
     if req.script.trim().is_empty() {
         return ExecuteShellResult {
@@ -81,14 +99,14 @@ pub async fn execute_shell_streaming(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_task = tokio::spawn(read_stream_chunks(
+    let mut stdout_task = tokio::spawn(read_stream_chunks(
         stdout_pipe,
         req.task_id.clone(),
         ShellOutputStream::Stdout,
         Arc::clone(&seq),
         chunk_tx.clone(),
     ));
-    let stderr_task = tokio::spawn(read_stream_chunks(
+    let mut stderr_task = tokio::spawn(read_stream_chunks(
         stderr_pipe,
         req.task_id.clone(),
         ShellOutputStream::Stderr,
@@ -98,36 +116,60 @@ pub async fn execute_shell_streaming(
 
     let wait_future = async {
         let status = child.wait().await?;
-        let stdout = stdout_task.await.unwrap_or_default();
-        let stderr = stderr_task.await.unwrap_or_default();
+        let stdout = (&mut stdout_task).await.unwrap_or_default();
+        let stderr = (&mut stderr_task).await.unwrap_or_default();
         Ok::<_, std::io::Error>((status, stdout, stderr))
     };
 
-    match timeout(limit, wait_future).await {
-        Ok(Ok((status, stdout, stderr))) => ExecuteShellResult {
-            task_id: req.task_id.clone(),
-            exit_code: status.code().unwrap_or(-1),
-            stdout,
-            stderr,
-            error: String::new(),
-            finished_at: current_unix_seconds(),
-        },
-        Ok(Err(err)) => ExecuteShellResult {
-            task_id: req.task_id.clone(),
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: String::new(),
-            error: format!("Failed while waiting for shell process: {err}"),
-            finished_at: current_unix_seconds(),
-        },
-        Err(_) => ExecuteShellResult {
-            task_id: req.task_id.clone(),
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: String::new(),
-            error: format!("Command timed out after {}s", limit.as_secs()),
-            finished_at: current_unix_seconds(),
-        },
+    let cancel_future = async {
+        match cancel_rx {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+
+    tokio::select! {
+        _ = cancel_future => {
+            let _ = child.kill().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            ExecuteShellResult {
+                task_id: req.task_id.clone(),
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: "Command cancelled".to_string(),
+                finished_at: current_unix_seconds(),
+            }
+        }
+        outcome = timeout(limit, wait_future) => match outcome {
+            Ok(Ok((status, stdout, stderr))) => ExecuteShellResult {
+                task_id: req.task_id.clone(),
+                exit_code: status.code().unwrap_or(-1),
+                stdout,
+                stderr,
+                error: String::new(),
+                finished_at: current_unix_seconds(),
+            },
+            Ok(Err(err)) => ExecuteShellResult {
+                task_id: req.task_id.clone(),
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: format!("Failed while waiting for shell process: {err}"),
+                finished_at: current_unix_seconds(),
+            },
+            Err(_) => ExecuteShellResult {
+                task_id: req.task_id.clone(),
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: format!("Command timed out after {}s", limit.as_secs()),
+                finished_at: current_unix_seconds(),
+            },
+        }
     }
 }
 
@@ -427,6 +469,37 @@ mod tests {
         assert!(combined.contains("line-1"), "combined={combined:?}");
         assert!(combined.contains("line-2"), "combined={combined:?}");
         assert!(chunks.windows(2).all(|w| w[0].seq < w[1].seq));
+
+        let _ = fs::remove_dir_all(work_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_shell_cancellable_terminates_running_process() {
+        use super::execute_shell_cancellable;
+        use tokio::sync::oneshot;
+
+        let dir = temp_work_dir("cancel");
+        let work_dir = dir.resolve("");
+        #[cfg(windows)]
+        let script = "Start-Sleep -Seconds 10";
+        #[cfg(not(windows))]
+        let script = "sleep 10";
+
+        let req = ExecuteShellRequest {
+            task_id: "task-cancel".to_string(),
+            script: script.to_string(),
+            timeout_seconds: 30,
+        };
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let _ = cancel_tx.send(());
+        });
+
+        let res = execute_shell_cancellable(&req, &work_dir, None, Some(cancel_rx)).await;
+        assert_eq!(res.exit_code, -1);
+        assert!(res.error.contains("cancelled"), "error={}", res.error);
 
         let _ = fs::remove_dir_all(work_dir);
     }
