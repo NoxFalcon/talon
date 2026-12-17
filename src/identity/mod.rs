@@ -36,9 +36,11 @@ pub enum IdentityError {
     #[error("Failed to write device keypair file {path}: {source}")]
     WriteKeypair { path: PathBuf, source: io::Error },
 
+    #[cfg(windows)]
     #[error("Failed to protect device keypair for {path}: {source}")]
     ProtectKeypair { path: PathBuf, source: io::Error },
 
+    #[cfg(windows)]
     #[error("Failed to unprotect device keypair from {path}: {source}")]
     UnprotectKeypair { path: PathBuf, source: io::Error },
 
@@ -253,7 +255,9 @@ fn decode_secret_32(
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceIdentity, IdentityError, KEYPAIR_FILE, SECRETS_DIR};
+    #[cfg(windows)]
+    use super::SECRETS_DIR;
+    use super::{DeviceIdentity, IdentityError, KEYPAIR_FILE};
     use crate::context::TalonHome;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
