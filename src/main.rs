@@ -8,6 +8,7 @@ mod ipc;
 mod protocol;
 mod registration;
 mod shell;
+mod workspace;
 mod ws;
 
 use std::process;

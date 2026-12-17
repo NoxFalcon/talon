@@ -15,8 +15,9 @@ use tracing::{debug, info, warn};
 
 use crate::engine_client::build_signing_payload;
 use crate::identity::DeviceIdentity;
-use crate::protocol::v1::{Heartbeat, TalonFrame, talon_frame::Payload};
+use crate::protocol::v1::{Heartbeat, PrepareWorkspaceResult, TalonFrame, talon_frame::Payload};
 use crate::shell;
+use crate::workspace;
 
 const WS_PATH: &str = "/api/v1/talon/ws";
 const HEADER_TIMESTAMP: &str = "X-Talon-Timestamp";
@@ -281,6 +282,52 @@ fn handle_incoming_frame(
             {
                 let _ = cancel_tx.send(());
             }
+        }
+        Some(Payload::PrepareWorkspaceRequest(req)) => {
+            let work_dir = work_dir.to_path_buf();
+            let outbound_tx = outbound_tx.clone();
+            let frame_id = frame.id;
+            info!(
+                request_id = %req.request_id,
+                pipeline_id = %req.pipeline_id,
+                "Preparing pipeline workspace per engine request"
+            );
+            tokio::spawn(async move {
+                let request_id = req.request_id.clone();
+                let pipeline_id = req.pipeline_id.clone();
+                let prepare_res = tokio::task::spawn_blocking(move || {
+                    workspace::prepare_workspace(&work_dir, &pipeline_id)
+                })
+                .await;
+
+                let result = match prepare_res {
+                    Ok(Ok(path)) => PrepareWorkspaceResult {
+                        request_id,
+                        workspace_path: path.to_string_lossy().into_owned(),
+                        error: String::new(),
+                    },
+                    Ok(Err(err)) => PrepareWorkspaceResult {
+                        request_id,
+                        workspace_path: String::new(),
+                        error: err,
+                    },
+                    Err(err) => PrepareWorkspaceResult {
+                        request_id,
+                        workspace_path: String::new(),
+                        error: format!("workspace preparation task failed: {err}"),
+                    },
+                };
+
+                let reply = TalonFrame {
+                    protocol_version: PROTOCOL_VERSION,
+                    id: frame_id,
+                    timestamp: current_unix_seconds(),
+                    payload: Some(Payload::PrepareWorkspaceResult(result)),
+                };
+                if outbound_tx.send(reply).await.is_err() {
+                    debug!("Dropped prepare workspace result because WebSocket session closed");
+                }
+            });
         }
         _ => {}
     }
