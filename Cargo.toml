@@ -41,11 +41,13 @@ section = "utils"
 priority = "optional"
 assets = [
     ["target/release/talon", "usr/bin/", "755"],
+    ["packaging/systemd/talon.service", "lib/systemd/system/talon.service", "644"],
     ["README.md", "usr/share/doc/talon/README.md", "644"],
 ]
 
 [package.metadata.generate-rpm]
 assets = [
     { source = "target/release/talon", dest = "/usr/bin/talon", mode = "755" },
+    { source = "packaging/systemd/talon.service", dest = "/usr/lib/systemd/system/talon.service", mode = "644" },
     { source = "README.md", dest = "/usr/share/doc/talon/README.md", mode = "644" },
 ]

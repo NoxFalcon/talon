@@ -37,3 +37,15 @@ cargo build --release
 # 查看当前守护进程与注册状态
 .\target\debug\talon.exe status
 ```
+
+### 3. Linux 安装包（`.deb` / `.rpm`）与 Systemd 服务
+
+安装 `.deb` 或 `.rpm` 后会自动安装 `talon.service`（主目录为 `/var/lib/talon`，工作目录默认为 `/var/lib/talon/work`）：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now talon
+
+# 向 engine 注册当前节点
+sudo talon register --token <ENROLLMENT_TOKEN> --url http://<ENGINE_HOST>:8080 --name <NODE_NAME>
+```

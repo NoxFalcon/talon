@@ -1,0 +1,16 @@
+[Unit]
+Description=NoxFalcon Talon Device Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'test -f /var/lib/talon/config.toml || printf "work_dir = \"/var/lib/talon/work\"\n" > /var/lib/talon/config.toml'
+ExecStart=/usr/bin/talon --home /var/lib/talon daemon
+Restart=always
+RestartSec=5
+StateDirectory=talon
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
