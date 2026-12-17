@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v2026.12.17-2241] - 2026-12-17
+
+### Fixed
+
+- 修复 `talon.service` 初始化 `/var/lib/talon/config.toml` 时 systemd 剥离引号导致 TOML 解析失败的问题。
+- 为 `ws.rs` 补充 10 秒握手超时、5 秒发送超时、2 秒关闭超时与 75 秒心跳回执活跃检测，解决断线半开后重连与重注册卡死问题。
+
+### Changed
+
+- 新增 `talon.service` Systemd 单元并打包进 `.deb` / `.rpm`，默认工作目录为 `/var/lib/talon/work`。
+- 将 `Cargo.toml` 版本号同步为 `2026.12.17-2241`。
+
 ## [v2026.12.17] - 2026-12-17
 
 ### Added
@@ -36,4 +48,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - 完善 [README.md](README.md)，补充核心能力说明、多平台构建与校验命令及守护进程启动注册示例。
 
+[v2026.12.17-2241]: https://github.com/NoxFalcon/talon/compare/v2026.12.17...v2026.12.17-2241
 [v2026.12.17]: https://github.com/NoxFalcon/talon/commits/v2026.12.17

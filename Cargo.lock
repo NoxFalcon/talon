@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "talon"
-version = "2026.12.17"
+version = "2026.12.17-2241"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
