@@ -33,3 +33,18 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 [build-dependencies]
 prost-build = "0.13"
 protoc-bin-vendored = "3"
+
+[package.metadata.deb]
+maintainer = "NoxFalcon <noreply@noxfalcon.dev>"
+section = "utils"
+priority = "optional"
+assets = [
+    ["target/release/talon", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/talon/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/talon", dest = "/usr/bin/talon", mode = "755" },
+    { source = "README.md", dest = "/usr/share/doc/talon/README.md", mode = "644" },
+]

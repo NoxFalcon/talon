@@ -58,13 +58,10 @@ jobs:
         include:
           - os: ubuntu-latest
             target_name: linux-x86_64
-            archive_ext: tar.gz
           - os: windows-latest
             target_name: windows-x86_64
-            archive_ext: zip
           - os: macos-latest
             target_name: macos-arm64
-            archive_ext: tar.gz
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -85,24 +82,40 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Linux packaging tools (.deb / .rpm)
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package archive (Unix)
-        if: runner.os != 'Windows'
+      - name: Package Linux formats (.tar.gz / .deb / .rpm)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -czf "dist/talon-${{ matrix.target_name }}.tar.gz" -C target/release talon
+          cargo deb --no-build --output "dist/talon-${{ matrix.target_name }}.deb"
+          cargo generate-rpm --output "dist/talon-${{ matrix.target_name }}.rpm"
+
+      - name: Package macOS format (.tar.gz)
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           mkdir -p dist
           tar -czf "dist/talon-${{ matrix.target_name }}.tar.gz" -C target/release talon
 
-      - name: Package archive (Windows)
+      - name: Package Windows formats (.zip / .exe)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Compress-Archive -Path target/release/talon.exe -DestinationPath "dist/talon-${{ matrix.target_name }}.zip" -Force
+          Copy-Item target/release/talon.exe "dist/talon-${{ matrix.target_name }}.exe"
 
-      - name: Upload packaged artifact
+      - name: Upload packaged artifacts
         uses: actions/upload-artifact@v4
         with:
           name: talon-${{ matrix.target_name }}
@@ -123,6 +136,12 @@ jobs:
           pattern: talon-*
           path: dist
           merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
