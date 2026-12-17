@@ -63,7 +63,7 @@ async fn run(cli: Cli) -> Result<()> {
                 bail!("Home directory is required: pass --home <DIR> or set {HOME_ENV}");
             };
             let home = TalonHome::init(raw_home)?;
-            let config = TalonConfig::load_or_init(&home)?;
+            let config = TalonConfig::load_or_init_with_override(&home, cli.work_dir.as_deref())?;
             let identity = DeviceIdentity::load_or_generate(&home)?;
             daemon::run(home, &config, identity).await
         }

@@ -79,6 +79,28 @@ impl TalonConfig {
     }
 
     /**
+     * 加载或初始化配置；当指定了命令行/环境变量覆盖工作目录时，优先使用该工作目录并确保其存在。
+     *
+     * @param home 已初始化的 talon 主目录
+     * @param work_dir_override 可选工作目录覆盖路径
+     * @return 校验后的 `TalonConfig` 实例
+     */
+    pub fn load_or_init_with_override(
+        home: &TalonHome,
+        work_dir_override: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        let Some(raw_override) = work_dir_override else {
+            return Self::load_or_init(home);
+        };
+        let raw_str = raw_override.to_string_lossy();
+        let config_path = home.resolve(CONFIG_FILE);
+        let resolved_override = resolve_work_dir(home, &raw_str, &config_path)?;
+        let mut config = Self::load_or_init_with_default(home, &resolved_override)?;
+        config.work_dir = resolved_override;
+        Ok(config)
+    }
+
+    /**
      * 使用指定的默认工作目录加载或初始化配置文件（便于测试隔离真实用户目录）。
      *
      * @param home 已初始化的 talon 主目录

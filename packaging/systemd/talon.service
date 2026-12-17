@@ -5,8 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=/bin/sh -c 'mkdir -p /var/lib/talon/work; test -s /var/lib/talon/config.toml || printf "work_dir = %c/var/lib/talon/work%c\n" 39 39 > /var/lib/talon/config.toml'
-ExecStart=/usr/bin/talon --home /var/lib/talon daemon
+ExecStart=/usr/bin/talon --home /var/lib/talon --work /var/lib/talon/work daemon
 Restart=always
 RestartSec=5
 StateDirectory=talon

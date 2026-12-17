@@ -29,6 +29,20 @@ pub struct Cli {
     pub home: Option<PathBuf>,
 
     /**
+     * 可选任务工作目录路径，优先读取 `--work-dir` / `--work`，其次读取 `NOXFALCON_WORK_DIR`。
+     */
+    #[arg(
+        long,
+        visible_alias = "work",
+        env = "NOXFALCON_WORK_DIR",
+        global = true,
+        value_name = "DIR",
+        help = "Task working directory (overrides config.toml)",
+        long_help = None
+    )]
+    pub work_dir: Option<PathBuf>,
+
+    /**
      * 具体执行的子命令。
      */
     #[command(subcommand)]
