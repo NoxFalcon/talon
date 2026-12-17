@@ -130,6 +130,23 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract changelog section from CHANGELOGS.md
+        shell: bash
+        run: |
+          awk -v ver="${GITHUB_REF_NAME}" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; print; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOGS.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            cp CHANGELOGS.md release-notes.md
+          fi
+
       - name: Download packaged artifacts
         uses: actions/download-artifact@v4
         with:
@@ -147,4 +164,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          generate_release_notes: true
+          body_path: release-notes.md
+          generate_release_notes: false
