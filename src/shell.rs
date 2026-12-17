@@ -25,6 +25,7 @@ const TRUNCATED_NOTICE: &str = "\n[output truncated]\n";
  * @param work_dir 已校验的工作目录
  * @return 包含退出码、标准输出/错误及完成时间的 `ExecuteShellResult`
  */
+#[allow(dead_code)]
 pub async fn execute_shell(req: &ExecuteShellRequest, work_dir: &Path) -> ExecuteShellResult {
     execute_shell_streaming(req, work_dir, None).await
 }
@@ -37,6 +38,7 @@ pub async fn execute_shell(req: &ExecuteShellRequest, work_dir: &Path) -> Execut
  * @param chunk_tx 可选增量输出发送通道
  * @return 包含退出码、标准输出/错误及完成时间的 `ExecuteShellResult`
  */
+#[allow(dead_code)]
 pub async fn execute_shell_streaming(
     req: &ExecuteShellRequest,
     work_dir: &Path,
@@ -579,7 +581,9 @@ fn resolve_working_dir(work_dir: &Path, requested: &str) -> Result<PathBuf, Stri
     let target_canon = std::fs::canonicalize(&candidate)
         .map_err(|err| format!("Invalid working directory '{trimmed}': {err}"))?;
     if !target_canon.is_dir() {
-        return Err(format!("Invalid working directory '{trimmed}': not a directory"));
+        return Err(format!(
+            "Invalid working directory '{trimmed}': not a directory"
+        ));
     }
     if !target_canon.starts_with(&root_canon) {
         return Err(format!(
@@ -890,8 +894,8 @@ mod tests {
     async fn execute_shell_uses_custom_working_dir_inside_work_dir() {
         let dir = temp_work_dir("custom-wd");
         let work_dir = dir.resolve("");
-        let sub_ws = crate::workspace::prepare_workspace(&work_dir, "pipe-wd-1")
-            .expect("prepare workspace");
+        let sub_ws =
+            crate::workspace::prepare_workspace(&work_dir, "pipe-wd-1").expect("prepare workspace");
         #[cfg(windows)]
         let script = "(Get-Location).Path";
         #[cfg(not(windows))]
@@ -924,7 +928,11 @@ mod tests {
 
         let res = execute_shell(&req, &work_dir).await;
         assert_eq!(res.exit_code, -1);
-        assert!(res.error.contains("Invalid working directory"), "error={}", res.error);
+        assert!(
+            res.error.contains("Invalid working directory"),
+            "error={}",
+            res.error
+        );
 
         let _ = fs::remove_dir_all(work_dir);
     }
