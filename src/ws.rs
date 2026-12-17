@@ -25,6 +25,9 @@ const HEADER_PUBLIC_KEY: &str = "X-Talon-Public-Key";
 const HEADER_SIGNATURE: &str = "X-Talon-Signature";
 const PROTOCOL_VERSION: u32 = 1;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(75);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -76,6 +79,7 @@ pub async fn run_loop(
             continue;
         };
 
+        let session_started = tokio::time::Instant::now();
         let result = connect_and_serve(
             &base_url,
             &identity,
@@ -86,6 +90,10 @@ pub async fn run_loop(
         .await;
         if *shutdown_rx.borrow() {
             break;
+        }
+
+        if session_started.elapsed() >= HEARTBEAT_INTERVAL {
+            backoff = INITIAL_BACKOFF;
         }
 
         match result {
@@ -140,7 +148,21 @@ async fn connect_and_serve(
     let ws_url = build_ws_url(base_url)?;
     let request = build_ws_request(&ws_url, identity, current_unix_seconds())?;
 
-    let (mut ws_stream, _) = connect_async(request).await?;
+    let mut ws_stream = tokio::select! {
+        _ = shutdown_rx.changed() => return Ok(SessionExit::Closed),
+        res = server_url_rx.changed() => {
+            if res.is_ok() {
+                return Ok(SessionExit::UrlChanged);
+            }
+            return Ok(SessionExit::Closed);
+        }
+        res = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request)) => {
+            match res {
+                Ok(inner) => inner?.0,
+                Err(_) => anyhow::bail!("WebSocket handshake timed out after {}s", CONNECT_TIMEOUT.as_secs()),
+            }
+        }
+    };
     info!(url = %ws_url, "Connected to engine WebSocket");
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<TalonFrame>(32);
@@ -149,48 +171,76 @@ async fn connect_and_serve(
 
     let mut seq: u64 = 1;
     let first_hb = build_heartbeat_frame(seq, current_unix_seconds());
-    ws_stream
-        .send(Message::Binary(first_hb.encode_to_vec().into()))
-        .await?;
+    tokio::time::timeout(
+        IO_TIMEOUT,
+        ws_stream.send(Message::Binary(first_hb.encode_to_vec().into())),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Timed out sending initial heartbeat"))??;
 
+    let mut last_activity = tokio::time::Instant::now();
     let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
     ticker.tick().await;
 
     loop {
+        let liveness_deadline = last_activity + HEARTBEAT_TIMEOUT;
         tokio::select! {
             _ = shutdown_rx.changed() => {
-                let _ = ws_stream.close(None).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), ws_stream.close(None)).await;
                 return Ok(SessionExit::Closed);
             }
             res = server_url_rx.changed() => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), ws_stream.close(None)).await;
                 if res.is_ok() {
-                    let _ = ws_stream.close(None).await;
                     return Ok(SessionExit::UrlChanged);
                 }
+                return Ok(SessionExit::Closed);
+            }
+            _ = tokio::time::sleep_until(liveness_deadline) => {
+                warn!(
+                    timeout_secs = HEARTBEAT_TIMEOUT.as_secs(),
+                    "Engine WebSocket heartbeat timed out; reconnecting"
+                );
+                let _ = tokio::time::timeout(Duration::from_secs(2), ws_stream.close(None)).await;
                 return Ok(SessionExit::Closed);
             }
             _ = ticker.tick() => {
                 seq = seq.wrapping_add(1);
                 let frame = build_heartbeat_frame(seq, current_unix_seconds());
-                ws_stream
-                    .send(Message::Binary(frame.encode_to_vec().into()))
-                    .await?;
+                tokio::time::timeout(
+                    IO_TIMEOUT,
+                    ws_stream.send(Message::Binary(frame.encode_to_vec().into())),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Timed out sending heartbeat"))??;
             }
             Some(outbound) = outbound_rx.recv() => {
-                ws_stream
-                    .send(Message::Binary(outbound.encode_to_vec().into()))
-                    .await?;
+                tokio::time::timeout(
+                    IO_TIMEOUT,
+                    ws_stream.send(Message::Binary(outbound.encode_to_vec().into())),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Timed out sending outbound frame"))??;
             }
             msg = ws_stream.next() => {
                 match msg {
                     Some(Ok(Message::Binary(bytes))) => {
+                        last_activity = tokio::time::Instant::now();
                         handle_incoming_frame(&bytes, work_dir, &outbound_tx, &active_tasks);
                     }
                     Some(Ok(Message::Ping(data))) => {
-                        ws_stream.send(Message::Pong(data)).await?;
+                        last_activity = tokio::time::Instant::now();
+                        tokio::time::timeout(IO_TIMEOUT, ws_stream.send(Message::Pong(data)))
+                            .await
+                            .map_err(|_| anyhow::anyhow!("Timed out sending pong"))??;
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_activity = tokio::time::Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None => return Ok(SessionExit::Closed),
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        last_activity = tokio::time::Instant::now();
+                    }
                     Some(Err(err)) => return Err(err.into()),
                 }
             }
