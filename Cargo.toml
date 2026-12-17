@@ -1,6 +1,6 @@
 [package]
 name = "talon"
-version = "2026.12.17-2241"
+version = "2026.12.17"
 edition = "2024"
 description = "NoxFalcon device agent"
 license = "MIT"
