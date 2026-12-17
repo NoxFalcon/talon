@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -77,8 +77,22 @@ pub async fn execute_shell_cancellable(
         Duration::from_secs(DEFAULT_TIMEOUT_SECS)
     };
 
+    let effective_work_dir = match resolve_working_dir(work_dir, &req.working_dir) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return ExecuteShellResult {
+                task_id: req.task_id.clone(),
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: err,
+                finished_at: current_unix_seconds(),
+            };
+        }
+    };
+
     let mut cmd = build_shell_command(&req.script);
-    cmd.current_dir(work_dir)
+    cmd.current_dir(&effective_work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -540,6 +554,42 @@ fn decode_shell_output(bytes: &[u8]) -> String {
 }
 
 /**
+ * 解析并校验请求指定的执行工作目录，禁止越界访问 `work_dir` 之外的路径。
+ *
+ * @param work_dir `talon` 主工作目录
+ * @param requested 请求传入的工作目录路径（为空时默认使用 `work_dir`）
+ * @return 校验通过后的有效目录路径
+ */
+fn resolve_working_dir(work_dir: &Path, requested: &str) -> Result<PathBuf, String> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Ok(work_dir.to_path_buf());
+    }
+
+    let root_canon = std::fs::canonicalize(work_dir)
+        .map_err(|err| format!("Invalid base work_dir '{}': {err}", work_dir.display()))?;
+    let candidate = {
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            work_dir.join(p)
+        }
+    };
+    let target_canon = std::fs::canonicalize(&candidate)
+        .map_err(|err| format!("Invalid working directory '{trimmed}': {err}"))?;
+    if !target_canon.is_dir() {
+        return Err(format!("Invalid working directory '{trimmed}': not a directory"));
+    }
+    if !target_canon.starts_with(&root_canon) {
+        return Err(format!(
+            "Invalid working directory '{trimmed}': escapes talon work_dir"
+        ));
+    }
+    Ok(target_canon)
+}
+
+/**
  * 获取当前 Unix 秒级时间戳。
  *
  * @return Unix 秒级时间戳
@@ -577,6 +627,7 @@ mod tests {
             task_id: "task-1".to_string(),
             script: "echo hello-noxfalcon".to_string(),
             timeout_seconds: 10,
+            working_dir: String::new(),
         };
 
         let res = execute_shell(&req, &work_dir).await;
@@ -601,6 +652,7 @@ mod tests {
             task_id: "task-2".to_string(),
             script: script.to_string(),
             timeout_seconds: 10,
+            working_dir: String::new(),
         };
 
         let res = execute_shell(&req, &work_dir).await;
@@ -624,6 +676,7 @@ mod tests {
             task_id: "task-3".to_string(),
             script: script.to_string(),
             timeout_seconds: 1,
+            working_dir: String::new(),
         };
 
         let res = execute_shell(&req, &work_dir).await;
@@ -641,6 +694,7 @@ mod tests {
             task_id: "task-4".to_string(),
             script: "   ".to_string(),
             timeout_seconds: 10,
+            working_dir: String::new(),
         };
 
         let res = execute_shell(&req, &work_dir).await;
@@ -663,6 +717,7 @@ mod tests {
             task_id: "task-5".to_string(),
             script: script.to_string(),
             timeout_seconds: 10,
+            working_dir: String::new(),
         };
 
         let res = execute_shell(&req, &work_dir).await;
@@ -697,6 +752,7 @@ mod tests {
             task_id: "task-stream".to_string(),
             script: script.to_string(),
             timeout_seconds: 10,
+            working_dir: String::new(),
         };
 
         let (tx, mut rx) = mpsc::channel(16);
@@ -731,6 +787,7 @@ mod tests {
             task_id: "task-cancel".to_string(),
             script: script.to_string(),
             timeout_seconds: 30,
+            working_dir: String::new(),
         };
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -794,6 +851,7 @@ mod tests {
             task_id: "task-cancel-tree".to_string(),
             script,
             timeout_seconds: 30,
+            working_dir: String::new(),
         };
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -824,6 +882,49 @@ mod tests {
             !alive,
             "grandchild pid {grandchild_pid} should be terminated"
         );
+
+        let _ = fs::remove_dir_all(work_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_shell_uses_custom_working_dir_inside_work_dir() {
+        let dir = temp_work_dir("custom-wd");
+        let work_dir = dir.resolve("");
+        let sub_ws = crate::workspace::prepare_workspace(&work_dir, "pipe-wd-1")
+            .expect("prepare workspace");
+        #[cfg(windows)]
+        let script = "(Get-Location).Path";
+        #[cfg(not(windows))]
+        let script = "pwd";
+
+        let req = ExecuteShellRequest {
+            task_id: "task-custom-wd".to_string(),
+            script: script.to_string(),
+            timeout_seconds: 10,
+            working_dir: sub_ws.to_string_lossy().into_owned(),
+        };
+
+        let res = execute_shell(&req, &work_dir).await;
+        assert_eq!(res.exit_code, 0, "error={}", res.error);
+        assert!(res.stdout.contains("pipe-wd-1"), "stdout={:?}", res.stdout);
+
+        let _ = fs::remove_dir_all(work_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_shell_rejects_working_dir_outside_work_dir() {
+        let dir = temp_work_dir("escape-wd");
+        let work_dir = dir.resolve("");
+        let req = ExecuteShellRequest {
+            task_id: "task-escape-wd".to_string(),
+            script: "echo nope".to_string(),
+            timeout_seconds: 10,
+            working_dir: "..".to_string(),
+        };
+
+        let res = execute_shell(&req, &work_dir).await;
+        assert_eq!(res.exit_code, -1);
+        assert!(res.error.contains("Invalid working directory"), "error={}", res.error);
 
         let _ = fs::remove_dir_all(work_dir);
     }
